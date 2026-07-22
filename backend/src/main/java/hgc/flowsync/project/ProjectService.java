@@ -1,12 +1,14 @@
 package hgc.flowsync.project;
 
 import java.time.LocalDate;
-import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 import hgc.flowsync.common.api.PageResponse;
 import hgc.flowsync.common.error.BusinessException;
 import hgc.flowsync.common.error.ErrorCode;
+import hgc.flowsync.common.time.ApiDateTime;
 import hgc.flowsync.summary.Summary;
 import hgc.flowsync.summary.SummaryMapper;
 import hgc.flowsync.task.Task;
@@ -17,6 +19,7 @@ import hgc.flowsync.user.CurrentUserService;
 import hgc.flowsync.user.SystemRole;
 import hgc.flowsync.user.User;
 import hgc.flowsync.user.UserMapper;
+import hgc.flowsync.user.UserWriteLockService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -36,6 +39,7 @@ public class ProjectService {
 	private final UserMapper userMapper;
 	private final CurrentUserService currentUserService;
 	private final ProjectAccessService projectAccessService;
+	private final UserWriteLockService userWriteLockService;
 
 	public ProjectService(
 		ProjectMapper projectMapper,
@@ -46,7 +50,8 @@ public class ProjectService {
 		SummaryMapper summaryMapper,
 		UserMapper userMapper,
 		CurrentUserService currentUserService,
-		ProjectAccessService projectAccessService) {
+		ProjectAccessService projectAccessService,
+		UserWriteLockService userWriteLockService) {
 		this.projectMapper = projectMapper;
 		this.projectMemberMapper = projectMemberMapper;
 		this.projectInvitationMapper = projectInvitationMapper;
@@ -56,6 +61,7 @@ public class ProjectService {
 		this.userMapper = userMapper;
 		this.currentUserService = currentUserService;
 		this.projectAccessService = projectAccessService;
+		this.userWriteLockService = userWriteLockService;
 	}
 
 	@Transactional(readOnly = true)
@@ -92,7 +98,7 @@ public class ProjectService {
 		query.orderByAsc(Project::getId)
 			.last("LIMIT " + size + " OFFSET " + (long) page * size);
 		return PageResponse.of(
-			projectMapper.selectList(query).stream().map(this::response).toList(),
+			responses(projectMapper.selectList(query)),
 			page,
 			size,
 			totalElements);
@@ -116,12 +122,34 @@ public class ProjectService {
 		LocalDate startDate,
 		LocalDate endDate,
 		String requestedOwnerId) {
-		User currentUser = currentUserService.requireForUpdate(authentication);
 		if (startDate != null && endDate != null && endDate.isBefore(startDate)) {
 			throw new BusinessException(ErrorCode.VALIDATION_ERROR);
 		}
 
-		User owner = owner(currentUser, requestedOwnerId);
+		User requestedBy = currentUserService.require(authentication);
+		Long requestedOwner = requestedOwnerId == null ? null : parseId(requestedOwnerId);
+		UserWriteLockService.LockedUsers lockedUsers =
+			userWriteLockService.lockUsers(requestedBy, requestedOwner);
+		User currentUser = lockedUsers.currentUser();
+		Long ownerId;
+		if (currentUser.getSystemRole() == SystemRole.USER) {
+			if (requestedOwnerId != null) {
+				throw new BusinessException(ErrorCode.VALIDATION_ERROR);
+			}
+			ownerId = currentUser.getId();
+		} else {
+			if (requestedOwner == null) {
+				throw new BusinessException(ErrorCode.VALIDATION_ERROR);
+			}
+			ownerId = requestedOwner;
+		}
+		User owner = lockedUsers.user(ownerId);
+		if (owner == null) {
+			throw new BusinessException(ErrorCode.NOT_FOUND);
+		}
+		if (!owner.isActive() || owner.getSystemRole() != SystemRole.USER) {
+			throw new BusinessException(ErrorCode.VALIDATION_ERROR);
+		}
 		Project project = new Project();
 		project.setOwnerId(owner.getId());
 		project.setName(name);
@@ -154,6 +182,7 @@ public class ProjectService {
 		projectAccessService.requireOwnerOrAdmin(project, currentUser);
 		projectAccessService.requireUnarchived(project);
 		validateDateRange(startDate, endDate);
+		validateTaskDueDates(projectId, startDate, endDate);
 		projectMapper.update(null, Wrappers.<Project>lambdaUpdate()
 			.eq(Project::getId, projectId)
 			.set(Project::getName, name)
@@ -170,12 +199,22 @@ public class ProjectService {
 		Authentication authentication,
 		Long projectId,
 		String requestedOwnerId) {
-		User currentUser = currentUserService.requireForUpdate(authentication);
+		long newOwnerId = parseId(requestedOwnerId);
+		User requestedBy = currentUserService.require(authentication);
+		UserWriteLockService.LockedUsers lockedUsers =
+			userWriteLockService.lockUsers(requestedBy, newOwnerId);
+		User currentUser = lockedUsers.currentUser();
+		User newOwner = lockedUsers.user(newOwnerId);
+		if (newOwner == null) {
+			throw new BusinessException(ErrorCode.NOT_FOUND);
+		}
+		if (!newOwner.isActive() || newOwner.getSystemRole() != SystemRole.USER) {
+			throw new BusinessException(ErrorCode.VALIDATION_ERROR);
+		}
 		Project project = projectAccessService.requireProjectForUpdate(projectId);
 		projectAccessService.requireOwnerOrAdmin(project, currentUser);
 		projectAccessService.requireUnarchived(project);
-		User newOwner = activeUserForUpdate(parseId(requestedOwnerId));
-		if (!projectMemberMapper.existsByProjectIdAndUserId(projectId, newOwner.getId())) {
+		if (!projectMemberMapper.existsByProjectIdAndUserIdForUpdate(projectId, newOwner.getId())) {
 			ProjectMember member = new ProjectMember();
 			member.setProjectId(projectId);
 			member.setUserId(newOwner.getId());
@@ -196,7 +235,7 @@ public class ProjectService {
 		projectAccessService.requireUnarchived(project);
 		projectMapper.update(null, Wrappers.<Project>lambdaUpdate()
 			.eq(Project::getId, projectId)
-			.set(Project::getArchivedAt, LocalDateTime.now()));
+			.set(Project::getArchivedAt, ApiDateTime.now()));
 		return response(projectMapper.selectById(projectId));
 	}
 
@@ -230,6 +269,9 @@ public class ProjectService {
 			if (!taskIds.isEmpty()) {
 				taskLogMapper.delete(Wrappers.<TaskLog>lambdaQuery()
 					.in(TaskLog::getTaskId, taskIds));
+				taskMapper.update(null, Wrappers.<Task>lambdaUpdate()
+					.in(Task::getId, taskIds)
+					.set(Task::getParentId, null));
 			}
 			taskMapper.delete(Wrappers.<Task>lambdaQuery()
 				.eq(Task::getProjectId, projectId));
@@ -243,57 +285,44 @@ public class ProjectService {
 		}
 	}
 
-	private User owner(User currentUser, String requestedOwnerId) {
-		if (currentUser.getSystemRole() == SystemRole.USER) {
-			if (requestedOwnerId != null) {
-				throw new BusinessException(ErrorCode.VALIDATION_ERROR);
-			}
-			return currentUser;
-		}
-		if (requestedOwnerId == null) {
-			throw new BusinessException(ErrorCode.VALIDATION_ERROR);
-		}
-
-		long ownerId;
-		try {
-			ownerId = Long.parseLong(requestedOwnerId);
-		} catch (NumberFormatException exception) {
-			throw new BusinessException(ErrorCode.VALIDATION_ERROR);
-		}
-		return activeUserForUpdate(ownerId);
-	}
-
-	private User activeUserForUpdate(long userId) {
-		User user = userMapper.selectOne(Wrappers.<User>lambdaQuery()
-			.eq(User::getId, userId)
-			.last("FOR UPDATE"));
-		if (user == null) {
-			throw new BusinessException(ErrorCode.NOT_FOUND);
-		}
-		if (!user.isActive() || user.getSystemRole() != SystemRole.USER) {
-			throw new BusinessException(ErrorCode.VALIDATION_ERROR);
-		}
-		return user;
-	}
-
 	private void cancelPendingInvitation(Long projectId, Long inviteeId) {
 		ProjectInvitation invitation = projectInvitationMapper
 			.selectByProjectIdAndInviteeIdForUpdate(projectId, inviteeId);
 		if (invitation != null && invitation.getStatus() == InvitationStatus.PENDING) {
 			invitation.setStatus(InvitationStatus.CANCELLED);
-			invitation.setRespondedAt(LocalDateTime.now());
+			invitation.setRespondedAt(ApiDateTime.now());
 			projectInvitationMapper.updateById(invitation);
 		}
 	}
 
 	private ProjectResponse response(Project project) {
-		return ProjectResponse.from(
-			project,
-			userMapper.selectById(project.getOwnerId()),
-			projectMemberMapper.selectCount(Wrappers.<ProjectMember>lambdaQuery()
-				.eq(ProjectMember::getProjectId, project.getId())),
-			taskMapper.countByProjectId(project.getId()),
-			taskMapper.countCompletedByProjectId(project.getId()));
+		return responses(List.of(project)).getFirst();
+	}
+
+	private List<ProjectResponse> responses(List<Project> projects) {
+		if (projects.isEmpty()) {
+			return List.of();
+		}
+		List<Long> projectIds = projects.stream().map(Project::getId).toList();
+		Map<Long, User> owners = userMapper.selectBatchIds(projects.stream()
+			.map(Project::getOwnerId)
+			.distinct()
+			.toList()).stream().collect(Collectors.toMap(User::getId, owner -> owner));
+		Map<Long, Long> memberCounts = projectMemberMapper.countByProjectIds(projectIds).stream()
+			.collect(Collectors.toMap(
+				ProjectMemberMapper.ProjectMemberCount::getProjectId,
+				ProjectMemberMapper.ProjectMemberCount::getMemberCount));
+		Map<Long, TaskMapper.ProjectTaskStats> taskStats = taskMapper.selectProjectStats(projectIds).stream()
+			.collect(Collectors.toMap(TaskMapper.ProjectTaskStats::getProjectId, stats -> stats));
+		return projects.stream().map(project -> {
+			TaskMapper.ProjectTaskStats stats = taskStats.get(project.getId());
+			return ProjectResponse.from(
+				project,
+				owners.get(project.getOwnerId()),
+				memberCounts.getOrDefault(project.getId(), 0L),
+				stats == null ? 0 : stats.getTotal(),
+				stats == null ? 0 : stats.getCompleted());
+		}).toList();
 	}
 
 	private static long parseId(String value) {
@@ -306,6 +335,25 @@ public class ProjectService {
 
 	private static void validateDateRange(LocalDate startDate, LocalDate endDate) {
 		if (startDate != null && endDate != null && endDate.isBefore(startDate)) {
+			throw new BusinessException(ErrorCode.VALIDATION_ERROR);
+		}
+	}
+
+	private void validateTaskDueDates(Long projectId, LocalDate startDate, LocalDate endDate) {
+		LambdaQueryWrapper<Task> query = Wrappers.<Task>lambdaQuery()
+			.eq(Task::getProjectId, projectId);
+		if (startDate != null && endDate != null) {
+			query.and(dates -> dates.lt(Task::getDueDate, startDate)
+				.or()
+				.gt(Task::getDueDate, endDate));
+		} else if (startDate != null) {
+			query.lt(Task::getDueDate, startDate);
+		} else if (endDate != null) {
+			query.gt(Task::getDueDate, endDate);
+		} else {
+			return;
+		}
+		if (taskMapper.selectCount(query) > 0) {
 			throw new BusinessException(ErrorCode.VALIDATION_ERROR);
 		}
 	}

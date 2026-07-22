@@ -3,6 +3,7 @@ package hgc.flowsync.overview;
 import java.time.LocalDate;
 import java.util.UUID;
 
+import hgc.flowsync.common.time.ApiDateTime;
 import hgc.flowsync.project.Priority;
 import hgc.flowsync.project.Project;
 import hgc.flowsync.project.ProjectMapper;
@@ -38,6 +39,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.hamcrest.Matchers.contains;
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -71,11 +73,11 @@ class OverviewControllerTests {
 		Project visible = insertProject(owner, "Visible Overview");
 		insertMember(visible, member);
 		Project hidden = insertProject(otherOwner, "Hidden Overview");
-		Task completed = insertTask(visible, member, TaskStatus.COMPLETED, LocalDate.now().minusDays(2));
-		Task overdue = insertTask(visible, member, TaskStatus.IN_PROGRESS, LocalDate.now().minusDays(1));
-		insertTask(visible, member, TaskStatus.CANCELLED, LocalDate.now().minusDays(1));
+		Task completed = insertTask(visible, member, TaskStatus.COMPLETED, ApiDateTime.today().minusDays(2));
+		Task overdue = insertTask(visible, member, TaskStatus.IN_PROGRESS, ApiDateTime.today().minusDays(1));
+		insertTask(visible, member, TaskStatus.CANCELLED, ApiDateTime.today().minusDays(1));
 		insertTask(hidden, otherOwner, TaskStatus.BLOCKED, null);
-		insertTaskLog(overdue, member);
+		TaskLog taskLog = insertTaskLog(overdue, member);
 		insertSummary(visible, completed, owner);
 
 		mockMvc.perform(get("/api/overview").session(login(member)))
@@ -96,8 +98,25 @@ class OverviewControllerTests {
 			.andExpect(jsonPath("$.recentActivities[?(@.type == 'PROJECT_CREATED')]").exists())
 			.andExpect(jsonPath("$.recentActivities[?(@.type == 'TASK_CREATED')]").exists())
 			.andExpect(jsonPath("$.recentActivities[?(@.type == 'TASK_PROGRESS_ADDED')]").exists())
+			.andExpect(jsonPath("$.recentActivities[?(@.type == 'TASK_PROGRESS_ADDED')].resourceId")
+				.value(contains(taskLog.getId().toString())))
 			.andExpect(jsonPath("$.recentActivities[?(@.type == 'SUMMARY_CREATED')]").exists())
 			.andExpect(jsonPath("$.recentActivities[0].occurredAt").isNotEmpty());
+	}
+
+	@Test
+	void recentActivitiesAreLimitedToTen() throws Exception {
+		User owner = insertUser(SystemRole.USER);
+		Project project = insertProject(owner, "Busy Overview");
+		for (int index = 0; index < 12; index++) {
+			insertTask(project, owner, TaskStatus.NOT_STARTED, null);
+		}
+
+		mockMvc.perform(get("/api/overview").session(login(owner)))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.counts.tasks").value(12))
+			.andExpect(jsonPath("$.tasksByStatus[0].count").value(12))
+			.andExpect(jsonPath("$.recentActivities.length()").value(10));
 	}
 
 	@Test
@@ -198,13 +217,14 @@ class OverviewControllerTests {
 		return taskMapper.selectById(task.getId());
 	}
 
-	private void insertTaskLog(Task task, User operator) {
+	private TaskLog insertTaskLog(Task task, User operator) {
 		TaskLog taskLog = new TaskLog();
 		taskLog.setTaskId(task.getId());
 		taskLog.setOperatorId(operator.getId());
 		taskLog.setProgressPercent(50);
 		taskLog.setContent("Half complete");
 		taskLogMapper.insert(taskLog);
+		return taskLog;
 	}
 
 	private void insertSummary(Project project, Task task, User creator) {

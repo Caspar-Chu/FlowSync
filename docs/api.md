@@ -209,6 +209,7 @@ Spring MVC 在路由和内容协商阶段产生的错误也使用相同结构。
 | `PROJECT_NOT_ARCHIVED` | 409 | 项目尚未归档，不能永久删除 |
 | `MEMBER_ALREADY_EXISTS` | 409 | 用户已经是项目成员 |
 | `MEMBER_HAS_ACTIVE_TASKS` | 409 | 成员仍负责未完成任务，不能移除 |
+| `TASK_ASSIGNEE_CHANGED` | 409 | 修改任务状态期间负责人发生并发变化，客户端应刷新后重试 |
 | `INVITATION_ALREADY_PENDING` | 409 | 已有待处理邀请 |
 | `INVALID_INVITATION_STATE` | 409 | 邀请状态不能进行该转换 |
 | `RESOURCE_IN_USE` | 409 | 资源仍被其他记录引用 |
@@ -550,6 +551,8 @@ API 只接受以下大写枚举值：
 | `username` | string | 是 | 1 到 50 个字符 |
 | `password` | string | 是 | 不允许为空；UTF-8 编码不得超过 72 字节，超出时按凭据错误处理 |
 
+缺少 `password`、发送 `null` 或空字符串时返回 `422 VALIDATION_ERROR`；超过 72 UTF-8 字节或凭据不匹配时统一返回 `401 INVALID_CREDENTIALS`。
+
 成功返回 `200` 和当前 User，同时由后端写入 HttpOnly Session Cookie。用户名或密码错误统一返回 `401 INVALID_CREDENTIALS`，不得暴露用户是否存在。
 
 ### 4.2 登出
@@ -571,7 +574,7 @@ API 只接受以下大写枚举值：
 | 请求字段 | 类型 | 必填 | 规则 |
 | --- | --- | --- | --- |
 | `displayName` | string | 是 | 1 到 50 |
-| `phone` | string/null | 是 | 最长 20 |
+| `phone` | string/null | 是 | `null` 或 1 到 20；空字符串无效 |
 | `email` | string/null | 是 | 最长 100，合法邮箱 |
 
 ```json
@@ -646,7 +649,7 @@ API 只接受以下大写枚举值：
 | `initialPassword` | string | 是 | 符合 4.5 节的密码安全策略，并由后端加密存储 |
 | `displayName` | string | 是 | 1 到 50 |
 | `systemRole` | SystemRole | 是 | `ADMIN` 或 `USER` |
-| `phone` | string/null | 是 | 最长 20 |
+| `phone` | string/null | 是 | `null` 或 1 到 20；空字符串无效 |
 | `email` | string/null | 是 | 最长 100，合法邮箱 |
 
 成功返回 `201 User`。
@@ -661,7 +664,7 @@ API 只接受以下大写枚举值：
 | 请求字段 | 类型 | 必填 | 规则 |
 | --- | --- | --- | --- |
 | `displayName` | string | 是 | 1 到 50 |
-| `phone` | string/null | 是 | 最长 20 |
+| `phone` | string/null | 是 | `null` 或 1 到 20；空字符串无效 |
 | `email` | string/null | 是 | 最长 100，合法邮箱 |
 | `systemRole` | SystemRole | 是 | - |
 | `active` | boolean | 是 | - |
@@ -967,7 +970,7 @@ owner 或 ADMIN 可操作，成功返回 `204`。不能移除当前 owner；成�
 }
 ```
 
-owner 或当前 assignee 可以修改，成功返回更新后的 `200 Task`。该接口只修改状态，因此不要求发送其他任务字段。
+owner 或当前 assignee 可以修改，成功返回更新后的 `200 Task`。该接口只修改状态，因此不要求发送其他任务字段。若处理期间负责人持续发生并发变化，后端返回 `409 TASK_ASSIGNEE_CHANGED`，客户端应刷新任务后重试。
 
 ### 7.5 查询任务日志
 
@@ -1105,7 +1108,7 @@ owner 或该日志创建者可以删除，成功返回 `204`。
   ],
   "recentActivities": [
     {
-      "type": "TASK_LOG_CREATED",
+      "type": "TASK_PROGRESS_ADDED",
       "resourceId": "601",
       "summary": "李明更新了任务进度",
       "occurredAt": "2026-07-13T08:30:00Z"
@@ -1132,6 +1135,12 @@ AI 计划采用以下流程：
 
 `AiTaskPlan` 是临时响应 DTO，不写入数据库，不创建 `planId`，也不建立 AI 计划表。只有最终导入的 Task 会持久化。
 
+后端通过可配置的 OpenAI-compatible Provider 生成内容。当前兼容范围为 Bearer Token、
+`/v1/chat/completions`、纯文本 message content 和非流式响应。Provider 调用失败、超时、
+响应过大、响应无法解析或输出不符合本节约束时返回 `502 AI_PROVIDER_ERROR`；Provider 或
+本服务的 AI 并发限制被触发时返回 `429 RATE_LIMITED`；AI 功能未启用时返回
+`503 SERVICE_UNAVAILABLE`。这些错误都不能包含 Provider 原始响应、凭据或底层异常消息。
+
 ### 9.1 获取单个任务建议
 
 `POST /ai/task-suggestions`
@@ -1141,7 +1150,7 @@ AI 计划采用以下流程：
 | 请求字段 | 类型 | 必填 | 规则 |
 | --- | --- | --- | --- |
 | `taskId` | string | 是 | 有效任务 ID |
-| `focus` | string/null | 否 | 希望 AI 重点回答的内容，可包含实际进展并要求生成 TaskLog 草稿 |
+| `focus` | string/null | 否 | 最长 2000；可包含实际进展并要求生成 TaskLog 草稿 |
 
 请求体示例：
 
@@ -1158,8 +1167,8 @@ AI 计划采用以下流程：
 
 | 响应字段 | 类型 | 可为 null | 说明 |
 | --- | --- | --- | --- |
-| `suggestion` | string | 否 | AI 生成的任务建议 |
-| `generatedAt` | datetime | 否 | 建议生成时间 |
+| `suggestion` | string | 否 | AI 生成的任务建议，1 到 5000 |
+| `generatedAt` | datetime | 否 | 后端成功解析并校验建议后的 UTC 时间 |
 
 响应体示例：
 
@@ -1194,8 +1203,8 @@ assignee 必须人工审阅并可编辑建议，再通过 `POST /tasks/{taskId}/
 
 | 请求字段 | 类型 | 必填 | 规则 |
 | --- | --- | --- | --- |
-| `goal` | string | 是 | 不允许为空 |
-| `description` | string/null | 否 | 补充背景 |
+| `goal` | string | 是 | 1 到 500，不允许为空 |
+| `description` | string/null | 否 | 最长 5000；补充背景 |
 | `constraints.maxItems` | integer | 否 | 1 到 20，默认 10 |
 | `constraints.targetEndDate` | date/null | 否 | 合法日期且符合项目日期范围 |
 
@@ -1203,16 +1212,16 @@ assignee 必须人工审阅并可编辑建议，再通过 `POST /tasks/{taskId}/
 
 | 响应字段 | 类型 | 可为 null | 说明 |
 | --- | --- | --- | --- |
-| `overview` | string | 否 | 计划整体说明 |
-| `items` | AiTaskPlanItem[] | 否 | 初步任务条目 |
-| `items[].draftId` | string | 否 | 本次计划内唯一的临时 ID |
-| `items[].parentDraftId` | string | 是 | 父条目的临时 ID |
-| `items[].title` | string | 否 | 任务标题 |
-| `items[].description` | string | 是 | 任务描述 |
+| `overview` | string | 否 | 计划整体说明，1 到 2000 |
+| `items` | AiTaskPlanItem[] | 否 | 1 到 `constraints.maxItems` 项，且最多 20 项 |
+| `items[].draftId` | string | 否 | 1 到 100；本次计划内唯一的临时 ID |
+| `items[].parentDraftId` | string | 是 | 最长 100；父条目的临时 ID，必须存在且不能形成循环 |
+| `items[].title` | string | 否 | 1 到 100；任务标题 |
+| `items[].description` | string | 是 | 最长 5000；任务描述 |
 | `items[].priority` | Priority | 否 | 任务优先级 |
-| `items[].dueDate` | date | 是 | 截止日期 |
-| `items[].assigneeId` | string | 是 | 负责人 ID |
-| `generatedAt` | datetime | 否 | 计划生成时间 |
+| `items[].dueDate` | date | 是 | 截止日期，非空时符合项目日期范围 |
+| `items[].assigneeId` | string | 是 | 负责人 ID，非空时必须是提供给 Provider 的有效 USER 成员 |
+| `generatedAt` | datetime | 否 | 后端成功解析并校验计划后的 UTC 时间 |
 
 响应体示例：
 
@@ -1258,8 +1267,8 @@ owner 必须以 USER 身份人工审阅计划，并可以修改、增加、删�
 | 请求字段 | 类型 | 必填 | 规则 |
 | --- | --- | --- | --- |
 | `items` | AiTaskPlanItem[] | 是 | 1 到 20 项 |
-| `items[].draftId` | string | 是 | 本次请求内唯一 |
-| `items[].parentDraftId` | string/null | 是 | 只能指向本次请求中的条目且不能形成循环 |
+| `items[].draftId` | string | 是 | 1 到 100；本次请求内唯一 |
+| `items[].parentDraftId` | string/null | 是 | 最长 100；只能指向本次请求中的条目且不能形成循环 |
 | `items[].title` | string | 是 | 1 到 100 |
 | `items[].description` | string/null | 是 | 最长 5000 |
 | `items[].priority` | Priority | 是 | - |

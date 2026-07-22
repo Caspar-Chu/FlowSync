@@ -93,15 +93,35 @@ class ProjectMembershipControllerTests {
 			.andExpect(jsonPath("$.code").value("FORBIDDEN"));
 		postIds(login(admin), "/api/projects/" + project.getId() + "/members", valid, inactive)
 			.andExpect(status().isUnprocessableEntity())
-			.andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
+			.andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+			.andExpect(jsonPath("$.errors[0].field").value("userIds[1]"));
 		postIds(login(admin), "/api/projects/" + project.getId() + "/members", valid, valid)
 			.andExpect(status().isUnprocessableEntity())
-			.andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
+			.andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+			.andExpect(jsonPath("$.errors[0].field").value("userIds[1]"));
+		postIds(login(owner), "/api/projects/" + project.getId() + "/invitations", valid, inactive)
+			.andExpect(status().isUnprocessableEntity())
+			.andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+			.andExpect(jsonPath("$.errors[0].field").value("userIds[1]"));
+		for (List<String> invalidIds : List.of(
+			java.util.Arrays.asList((String) null),
+			List.of("9".repeat(30)))) {
+			postRawIds(login(admin), "/api/projects/" + project.getId() + "/members", invalidIds)
+				.andExpect(status().isUnprocessableEntity())
+				.andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+				.andExpect(jsonPath("$.errors[0].field").value("userIds[0]"));
+			postRawIds(login(owner), "/api/projects/" + project.getId() + "/invitations", invalidIds)
+				.andExpect(status().isUnprocessableEntity())
+				.andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+				.andExpect(jsonPath("$.errors[0].field").value("userIds[0]"));
+		}
 		getMembers(login(valid), project)
-			.andExpect(status().isForbidden())
-			.andExpect(jsonPath("$.code").value("FORBIDDEN"));
+			.andExpect(status().isNotFound())
+			.andExpect(jsonPath("$.code").value("NOT_FOUND"));
 
 		assertThat(projectMemberMapper.existsByProjectIdAndUserId(project.getId(), valid.getId())).isFalse();
+		assertThat(projectInvitationMapper.selectByProjectIdAndInviteeIdForUpdate(
+			project.getId(), valid.getId())).isNull();
 	}
 
 	@Test
@@ -130,7 +150,8 @@ class ProjectMembershipControllerTests {
 
 		postIds(ownerSession, "/api/projects/" + project.getId() + "/invitations", invitee)
 			.andExpect(status().isConflict())
-			.andExpect(jsonPath("$.code").value("INVITATION_ALREADY_PENDING"));
+			.andExpect(jsonPath("$.code").value("INVITATION_ALREADY_PENDING"))
+			.andExpect(jsonPath("$.errors[0].field").value("userIds[0]"));
 		postIds(login(admin), "/api/projects/" + project.getId() + "/invitations", outsider)
 			.andExpect(status().isForbidden())
 			.andExpect(jsonPath("$.code").value("FORBIDDEN"));
@@ -224,20 +245,20 @@ class ProjectMembershipControllerTests {
 	}
 
 	@Test
-	void archivedProjectRejectsInvitationRejectionWithoutMutation() throws Exception {
+	void archivedProjectTakesPrecedenceOverInvalidInvitationState() throws Exception {
 		User owner = insertUser(SystemRole.USER, true);
 		User invitee = insertUser(SystemRole.USER, true);
 		Project project = insertProject(owner);
-		ProjectInvitation invitation = insertInvitation(project, invitee, owner, InvitationStatus.PENDING);
+		ProjectInvitation invitation = insertInvitation(project, invitee, owner, InvitationStatus.REJECTED);
 		project.setArchivedAt(java.time.LocalDateTime.now());
 		projectMapper.updateById(project);
 
-		respond(login(invitee), invitation.getId().toString(), InvitationStatus.REJECTED)
+		respond(login(invitee), invitation.getId().toString(), InvitationStatus.ACCEPTED)
 			.andExpect(status().isConflict())
 			.andExpect(jsonPath("$.code").value("PROJECT_ARCHIVED"));
 
 		assertThat(projectInvitationMapper.selectById(invitation.getId()).getStatus())
-			.isEqualTo(InvitationStatus.PENDING);
+			.isEqualTo(InvitationStatus.REJECTED);
 	}
 
 	@Test
@@ -296,12 +317,16 @@ class ProjectMembershipControllerTests {
 	}
 
 	private ResultActions postIds(LoginSession session, String path, User... users) throws Exception {
+		return postRawIds(session, path, java.util.Arrays.stream(users)
+			.map(user -> user.getId().toString()).toList());
+	}
+
+	private ResultActions postRawIds(LoginSession session, String path, List<String> userIds) throws Exception {
 		return mockMvc.perform(post(path)
 			.session(session.session())
 			.header(session.headerName(), session.token())
 			.contentType(MediaType.APPLICATION_JSON)
-			.content(objectMapper.writeValueAsBytes(new UserIdsBody(
-				java.util.Arrays.stream(users).map(user -> user.getId().toString()).toList()))));
+			.content(objectMapper.writeValueAsBytes(new UserIdsBody(userIds))));
 	}
 
 	private ResultActions getMembers(LoginSession session, Project project) throws Exception {
